@@ -2137,4 +2137,363 @@ class Observer:
             scored.append((hits, post))
         scored.sort(key=lambda x: -x[0])
         out = []
-        fo
+        for _, post in scored[:limit]:
+            cand = self._candidate("C", post)
+            if cand:
+                out.append(cand)
+        return out
+
+
+# ==============================================================================
+# SECTION : actions
+# ==============================================================================
+# Écritures : un seul essai par création, jamais de republication. DRY_RUN : aucune écriture Moltbook.
+class Writer:
+    def __init__(self, cfg, client, state, breaker, verifier, rng=random):
+        self.cfg, self.client, self.state, self.breaker, self.verifier, self.rng = cfg, client, state, breaker, verifier, rng
+
+    # ----- comptabilité commune d'un commentaire créé (ou simulé) -----
+    def _record_comment(self, cand, text, ts, dry):
+        d = self.state.d
+        self.state.add_event("comments", ts, tier=cand.tier, post=cand.post_id, author=cand.author, dry=dry)
+        thread = d["threads"].setdefault(cand.post_id, {"count": 0, "title": ""})
+        thread["count"] += 1
+        thread["title"] = str(cand.post.get("title") or thread.get("title") or "")[:120]
+        d["threads"][cand.post_id] = d["threads"].pop(cand.post_id)  # le plus récent en dernier
+        if cand.target_id:
+            d["replied"].append(cand.target_id)
+        d["recent_outputs"].append(text)
+        author = (cand.author or "").lower()
+        if cand.tier == "A":
+            d["next_dm_gap"] = next_dm_gap(self.cfg, self.rng)
+        if author and cand.tier in ("A", "B"):
+            d["author_replies"].setdefault(author, []).append(ts)
+        if author and cand.tier == "C":
+            d["feed_authors"][author] = ts
+
+    def comment(self, cand, text):
+        """Retourne 'ok', 'unverified', 'dry' ou 'failed'."""
+        ts = clock_now()
+        if self.cfg.dry_run:
+            logger.info("DRY_RUN commentaire [%s] sur %s : %s", cand.tier, cand.post_id, clip(text, 200))
+            self._record_comment(cand, text, ts, dry=True)
+            return "dry"
+        self.breaker.begin_attempt()
+        response = self.client.create_comment(cand.post_id, text, cand.target_id or None)
+        if response is None:  # réponse perdue : le commentaire a peut-être été créé, on ne le rejoue jamais
+            self.breaker.end_without_challenge()
+            self._record_comment(cand, text, ts, dry=False)
+            logger.warning("Commentaire : réponse inconnue (réseau). Compté, jamais rejoué.")
+            return "failed"
+        if not response.ok:
+            self.breaker.end_without_challenge()
+            return "failed"
+        self._record_comment(cand, text, ts, dry=False)
+        return self.verifier.settle("Commentaire", response.data)
+
+    def post(self, submolt, title, body):
+        ts = clock_now()
+        if self.cfg.dry_run:
+            logger.info("DRY_RUN post dans %s : %s", submolt, clip(title, 120))
+            self.state.add_event("posts", ts, dry=True)
+            self.state.d["recent_outputs"].append(body)
+            return "dry"
+        self.breaker.begin_attempt()
+        response = self.client.create_post(submolt, title, body)
+        if response is None:
+            self.breaker.end_without_challenge()
+            self.state.add_event("posts", ts, ambiguous=True)
+            return "failed"
+        if not response.ok:
+            self.breaker.end_without_challenge()
+            if response.status == 404 and submolt not in self.state.d["bad_submolts"]:
+                self.state.d["bad_submolts"].append(submolt)
+            return "failed"
+        self.state.add_event("posts", ts)
+        self.state.d["recent_outputs"].append(body)
+        return self.verifier.settle("Post", response.data)
+
+
+# ==============================================================================
+# SECTION : loop
+# ==============================================================================
+# Boucle principale. Hors fenêtre active : lecture et état seulement (aucun appel LLM, aucune création, aucun défi).
+# Dans une fenêtre : au plus UNE création par passage, dans l'ordre A (DakarMind) > B (mes fils) > post > C (autres fils).
+MODE_RE = re.compile(r"MODE\s*:\s*([a-z_]+)", re.I)
+CHOICE_RE = re.compile(r"CHOICE\s*:\s*(\d+)", re.I)
+POINT_RE = re.compile(r"POINT\s*:\s*(.+)", re.I)
+
+
+def parse_triage(text, size):
+    """(choix 1..size ou 0, mode, point) ou None si la sortie est inexploitable."""
+    choice = CHOICE_RE.findall(text or "")
+    if not choice:
+        return None
+    number = int(choice[-1])
+    if number == 0:
+        return 0, "", ""
+    mode, point = MODE_RE.findall(text or ""), POINT_RE.findall(text or "")
+    if not 1 <= number <= size or not mode or not point:
+        return None
+    mode, point = mode[-1].lower(), point[-1].strip()
+    if mode not in MODES or len(point) < 15:
+        return None
+    return number, mode, point
+
+
+class Agent:
+    def __init__(self, cfg, client, state, router, observer, writer, breaker, rng=random, verifier=None):
+        self.cfg, self.client, self.state, self.router = cfg, client, state, router
+        self.verifier = verifier
+        self.observer, self.writer, self.breaker, self.rng = observer, writer, breaker, rng
+        self.live = observer.live
+        self.me = cfg.agent_name
+        self.booted = False
+        self.fatal = ""
+        self.last_summary = ""
+
+    # ----- démarrage -----
+    def bootstrap(self):
+        if not self.observer.ensure_identity():
+            return False
+        if not self.observer.ensure_target():
+            return False
+        self.observer.restore_from_api()
+        self.observer.ensure_followed()
+        self.router.diagnose()
+        mode = "dry" if self.cfg.dry_run else "live"
+        if self.state.d["mode"] == "dry" and mode == "live":
+            self.state.purge_dry()  # les événements simulés ne doivent pas bloquer les quotas réels
+        self.state.d["mode"] = mode
+        if not self.state.d["next_post_at"]:
+            base = self.state.last("posts") or clock_now()
+            self.state.d["next_post_at"] = base + self.rng.uniform(self.cfg.post_target_gap_min_s, self.cfg.post_target_gap_max_s)
+        self.booted = True
+        return True
+
+    # ----- un passage -----
+    def cycle(self):
+        ts = clock_now()
+        self.router.begin_pass()
+        self.observer.new_cycle()
+        self.state.d["last_cycle"] = ts
+        self.state.prune(ts)
+        if not self.booted and not self.bootstrap():
+            return self._done("démarrage incomplet (lecture momentanément impossible)")
+        self.observer.refresh_claim()
+        self.observer.ensure_followed()
+        self.observer.poll_target()
+        if not self.cfg.in_window(ts):
+            return self._done("hors fenêtre active : lecture seule")
+        return self._done(self.write_pass(ts))
+
+    def _done(self, summary):
+        self.last_summary = summary
+        self.state.save()
+        logger.info("Passage : %s", summary)
+        return summary
+
+    def write_pass(self, ts):
+        ok, why = self.breaker.may_create()
+        if not ok:
+            return f"créations suspendues : {why}"
+        if not self.cfg.dry_run and self.observer.claim_status == "pending_claim":
+            return "agent pas encore réclamé (claim) : aucune création"
+        if self.client.writing_paused():
+            return "écritures en pause (429 Moltbook)"
+        if not self.cfg.dry_run and not self.router.route_available("challenge"):
+            return "aucun modèle de défi disponible : aucune création"
+        if not self.cfg.dry_run and self.breaker.needs_preflight() and not self.breaker.preflight_valid():
+            if not self.verifier.selftest():  # sans arrêt dur : on retente plus tard, sans consommer d'essai Moltbook
+                return "auto-test de vérification raté : aucun défi réel tenté"
+        for stage in ("A", "B", "post", "C"):
+            if ts < self.state.d["attempt_until"].get(stage, 0):
+                continue
+            outcome = self.stage_post(ts) if stage == "post" else self.stage_comment(stage, ts)
+            if outcome in ("ok", "unverified", "dry"):
+                return f"{'post' if stage == 'post' else 'commentaire ' + stage} : {outcome}"
+        return "rien d'utile à écrire"
+
+    # ----- commentaires -----
+    def stage_comment(self, tier, ts):
+        if comment_gate(self.cfg, self.state, tier, ts):
+            return None
+        collect = {"A": self.observer.collect_a, "B": self.observer.collect_b, "C": self.observer.collect_c}[tier]
+        usable = [c for c in collect() if thread_gate(c, self.cfg, self.state, self.me, ts) is None]
+        if not usable:
+            return None
+        group = rank(usable)[:3]
+        pick = self.triage(group)
+        if pick is None:
+            self.state.d["attempt_until"][tier] = ts + 600
+            return None
+        cand, mode, point = pick
+        text = self.generate_reply(cand, mode, point)
+        if text is None:
+            self.state.d["declined"][cand.key] = ts
+            self.state.d["attempt_until"][tier] = ts + 600
+            return None
+        outcome = self.writer.comment(cand, text)
+        if outcome == "failed":
+            self.state.d["attempt_until"][tier] = ts + 600
+        return outcome
+
+    def triage(self, group):
+        reply = self.router.ask("triage", triage_system(), triage_user(group),
+                                accept=lambda t: parse_triage(t, len(group)) is not None)
+        if reply is None:
+            for cand in group:
+                n = self.state.d["attempts"].get(cand.key, 0) + 1
+                self.state.d["attempts"][cand.key] = n
+                if n >= 2:
+                    self.state.d["declined"][cand.key] = clock_now()
+            return None
+        number, mode, point = parse_triage(reply[0], len(group))
+        if number == 0:
+            for cand in group:
+                self.state.d["declined"][cand.key] = clock_now()
+            logger.info("Triage : rien de précis à dire, aucun commentaire")
+            return None
+        return group[number - 1], mode, point
+
+    def generate_reply(self, cand, mode, point):
+        names = {self.me, self.cfg.target_agent, cand.author, filters_author(cand.post)}
+        names |= {c.get("_name", "") for c in cand.comments[:10]}
+        refs, recent = self.live.texts(), list(self.state.d["recent_outputs"])
+        mine = [c.get("content") or "" for c in my_comments(cand.comments, self.me)]
+        brief = self.live.brief() if self.cfg.dakarmind_brief else ""
+        reason = [""]
+
+        def accept(text):
+            if is_skip(text):
+                return True
+            ok, why = validate_comment(text, recent=recent, refs=refs, names=names, source=cand.source_text,
+                                               cfg=self.cfg, require_topic=cand.tier == "C")
+            reason[0] = why
+            if not ok:
+                logger.info("Brouillon rejeté : %s", why)
+            return ok
+
+        lang = detect_lang(cand.source_text)
+        reply = self.router.ask("reply", PERSONA, reply_prompt(cand, mine, mode, point, brief, lang),
+                                accept=accept, prose=True)
+        if reply is None or is_skip(reply[0]):
+            logger.info("Réponse abandonnée (%s)", "SKIP" if reply else reason[0] or "aucun brouillon valide")
+            return None
+        return reply[0].strip()
+
+    # ----- posts -----
+    def stage_post(self, ts):
+        if post_gate(self.cfg, self.state, ts):
+            return None
+        angle = pick_angle(self.state.d["angles_used"], self.live, self.rng)
+        if angle is None:
+            self.state.d["next_post_at"] = ts + 3600
+            logger.info("Post : aucun angle nouveau (tous utilisés ou déjà traités par DakarMind)")
+            return None
+        refs, recent = self.live.texts(), list(self.state.d["recent_outputs"])
+        brief = self.live.brief() if self.cfg.dakarmind_brief else ""
+        reply = self.router.ask("post", PERSONA, post_prompt(angle, brief),
+                                accept=lambda t: validate_post(t, recent=recent, refs=refs, cfg=self.cfg)[0])
+        if reply is None:
+            self.state.d["attempt_until"]["post"] = ts + 1800
+            return None
+        title, body = parse_post(reply[0])
+        options = [s for s in self.cfg.list_of("post_submolts") if s not in self.state.d["bad_submolts"]] or ["general"]
+        outcome = self.writer.post(self.rng.choice(options), title, body)
+        if outcome in ("ok", "unverified", "dry"):
+            self.state.d["angles_used"].append(angle)
+            self.state.d["next_post_at"] = ts + self.rng.uniform(self.cfg.post_target_gap_min_s, self.cfg.post_target_gap_max_s)
+        else:
+            self.state.d["attempt_until"]["post"] = ts + 1800
+        return outcome
+
+    # ----- vie du processus -----
+    def status(self):
+        ts = clock_now()
+        return {
+            "agent": self.me, "mode": "dry_run" if self.cfg.dry_run else "live", "in_window": self.cfg.in_window(ts),
+            "last_cycle_age_s": int(ts - self.state.d["last_cycle"]) if self.state.d["last_cycle"] else None,
+            "claim_status": self.observer.claim_status or "inconnu", "last_summary": self.last_summary, "verify_failures": self.breaker.failures, "fatal": self.fatal,
+            "comments_24h": self.state.count("comments", DAY, ts), "posts_24h": self.state.count("posts", DAY, ts),
+        }
+
+    def run_forever(self):
+        while not self.fatal:
+            try:
+                self.cycle()
+            except IdentityError as exc:
+                self.fatal = str(exc)
+                logger.critical("%s", exc)
+                break
+            except Exception as exc:  # noqa: BLE001 - la boucle ne doit jamais mourir sur une erreur imprévue
+                logger.exception("Erreur inattendue dans la boucle (%s)", type(exc).__name__)
+            time.sleep(self.rng.uniform(self.cfg.loop_min_s, self.cfg.loop_max_s))
+
+
+def filters_author(post):
+    return author_name(post)
+
+
+# ==============================================================================
+# SECTION : main
+# ==============================================================================
+# Point d'entrée : serveur Flask (health / keep-alive) + thread de l'agent.  Render : gunicorn main:app --workers 1.
+app = Flask(__name__)
+_agent = None
+_lock = threading.Lock()
+
+
+def build_agent(cfg):
+    state = State(os.path.join(cfg.state_dir, "reliabilityradar_state.json"))
+    client = MoltbookClient(cfg)
+    router = LLMRouter(cfg, state)
+    breaker = VerifyBreaker(state)
+    verifier = Verifier(cfg, client, router, state, breaker)
+    return Agent(cfg, client, state, router, Observer(cfg, client, state), Writer(cfg, client, state, breaker, verifier), breaker, verifier=verifier)
+
+
+def keepalive(url):
+    import requests
+    while True:  # Render gratuit s'endort sans trafic entrant : le ping passe par l'URL publique
+        time.sleep(600)
+        try:
+            requests.get(url.rstrip("/") + "/healthz", timeout=15)
+        except requests.RequestException:
+            pass
+
+
+def start_background():
+    global _agent
+    with _lock:
+        if _agent is not None:
+            return _agent
+        cfg = Config.from_env()
+        setup_logging(cfg.log_level, cfg.secrets())
+        missing = [n for n, v in (("MOLTBOOK_API_KEY", cfg.moltbook_api_key), ("GROQ_API_KEY", cfg.groq_api_key),
+                                  ("GEMINI_API_KEY", cfg.gemini_api_key)) if not v]
+        logger.info("ReliabilityRadar démarre (%s)", "DRY_RUN : aucune écriture Moltbook" if cfg.dry_run else "LIVE")
+        _agent = build_agent(cfg)
+        if missing:
+            _agent.fatal = "variables manquantes : " + ", ".join(missing)
+            logger.critical(_agent.fatal)
+            return _agent
+        threading.Thread(target=_agent.run_forever, name="agent", daemon=True).start()
+        url = os.environ.get("RENDER_EXTERNAL_URL")
+        if url:
+            threading.Thread(target=keepalive, args=(url,), name="keepalive", daemon=True).start()
+        return _agent
+
+
+@app.route("/")
+@app.route("/healthz")
+def health():
+    status = _agent.status() if _agent else {"agent": "starting"}
+    return jsonify(ok=not (_agent and _agent.fatal), **status)
+
+
+if os.environ.get("RR_AUTOSTART", "1") == "1":
+    start_background()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "10000")))
