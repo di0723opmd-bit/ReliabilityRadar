@@ -682,6 +682,12 @@ def balanced(text):
 complete_sentences = socle.complete_sentences      # forme héritée : texte terminé, blocs de code compris
 
 
+def trim_to_limit(text, limit=None):
+    """Brouillon trop long : on garde les phrases terminées qui tiennent dans la limite (jamais de phrase ni de bloc coupé)."""
+    cut = complete_sentences(str(text or "")[: limit or socle.MAX_REPLY_LENGTH])
+    return cut if len(cut) >= 40 else text
+
+
 def clip(text, limit):
     text = str(text or "").strip()
     if len(text) <= limit:
@@ -1369,6 +1375,8 @@ class LLMRouter:
             text = re.sub(r"<think>.*$", "", text, flags=re.S).strip()
             if prose and text and not is_skip(text):
                 text = complete_sentences(text)
+            if prose and task == "reply" and text and not is_skip(text) and len(text) > int(socle.MAX_REPLY_LENGTH * 1.2):
+                text = trim_to_limit(text)          # trop long : phrases terminées qui tiennent, au lieu de tout jeter
             if not text:
                 self._note_failure(provider, model, EMPTY_COOLDOWN, False)
                 logger.warning("LLM %s/%s [%s] réponse vide (finish_reason=%s)", provider, model, task,
@@ -2348,11 +2356,17 @@ class Agent:
 
     # ----- commentaires -----
     def stage_comment(self, tier, ts):
-        if comment_gate(self.cfg, self.state, tier, ts):
+        blocked = comment_gate(self.cfg, self.state, tier, ts)
+        if blocked:
+            logger.info("Commentaire %s : bloqué (%s)", tier, blocked)
             return None
         collect = {"A": self.observer.collect_a, "B": self.observer.collect_b, "C": self.observer.collect_c}[tier]
-        usable = [c for c in collect() if thread_gate(c, self.cfg, self.state, self.me, ts) is None]
+        found = list(collect())
+        why_not = Counter(thread_gate(c, self.cfg, self.state, self.me, ts) for c in found)
+        usable = [c for c in found if thread_gate(c, self.cfg, self.state, self.me, ts) is None]
         if not usable:
+            logger.info("Commentaire %s : aucun fil utilisable (%s candidat(s)%s)", tier, len(found),
+                        " ; " + ", ".join(f"{n} × {r}" for r, n in why_not.items() if r) if found else "")
             return None
         group = rank(usable)[:3]
         pick = self.triage(group)
@@ -2416,7 +2430,7 @@ class Agent:
             return ok
 
         lang = detect_lang(cand.source_text)
-        prompt = reply_prompt(cand, mine, mode, point, brief, lang, allowed)
+        prompt = reply_prompt(cand, mine, mode, point, brief, lang, allowed) + socle.variety_hint(recent)
         notes, lesson_ids = self.lessons.context(cand.source_text) if self.lessons else ("", [])
         if notes:
             prompt = f"{notes}\n\n{prompt}"
@@ -2429,7 +2443,9 @@ class Agent:
 
     # ----- posts -----
     def stage_post(self, ts):
-        if post_gate(self.cfg, self.state, ts):
+        blocked = post_gate(self.cfg, self.state, ts)
+        if blocked:
+            logger.info("Post : bloqué (%s)", blocked)
             return None
         angle = pick_angle(self.state.d["angles_used"], self.live, self.rng)
         if angle is None:
